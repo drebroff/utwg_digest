@@ -191,5 +191,48 @@ $resultEmpty = $analyzerNegative->analyze('2026-09-22', 'drupal_rus', []);
 assert($resultEmpty['has_job_discussion'] === false, "Empty messages must immediately return false");
 echo "OK!\n";
 
+// Test 7: GroqClient empty response diagnostics
+echo "7. Тест GroqClient (подробности при пустом ответе API)... ";
+$groqMock = new MockHandler([
+    new Response(200, [], json_encode([
+        'id' => 'chatcmpl-test',
+        'model' => 'openai/gpt-oss-20b',
+        'choices' => [
+            [
+                'index' => 0,
+                'message' => [
+                    'role' => 'assistant',
+                    'content' => '',
+                    'reasoning' => 'Some long reasoning trace',
+                ],
+                'finish_reason' => 'length',
+            ],
+        ],
+        'usage' => [
+            'prompt_tokens' => 120,
+            'completion_tokens' => 4096,
+            'total_tokens' => 4216,
+        ],
+    ])),
+]);
+$groqHttpClient = new Client(['handler' => HandlerStack::create($groqMock)]);
+$groqClient = new \App\Ai\GroqClient('test-groq-key', 'openai/gpt-oss-20b', $groqHttpClient);
+
+$caughtMessage = null;
+try {
+    $groqClient->generateDigest('system', 'user');
+} catch (RuntimeException $e) {
+    $caughtMessage = $e->getMessage();
+}
+
+assert($caughtMessage !== null, "GroqClient must throw RuntimeException on empty content");
+assert(str_contains($caughtMessage, 'status=200'), "Error must include HTTP status");
+assert(str_contains($caughtMessage, 'model=openai/gpt-oss-20b'), "Error must include model");
+assert(str_contains($caughtMessage, 'finish_reason=length'), "Error must include finish_reason");
+assert(str_contains($caughtMessage, 'reasoning_length=25'), "Error must include reasoning_length");
+assert(str_contains($caughtMessage, '"completion_tokens":4096'), "Error must include usage");
+assert(str_contains($caughtMessage, 'Raw response:'), "Error must include raw response");
+echo "OK!\n";
+
 echo "\n🎉 Все тесты компонентов успешно пройдены!\n";
 
