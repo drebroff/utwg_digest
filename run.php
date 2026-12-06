@@ -10,6 +10,7 @@ use App\Chan\CatalogParser;
 use App\Chan\ThreadParser;
 use App\Config;
 use App\Notifier\EmailAlert;
+use App\Storage\StateStore;
 use App\Telegram\TelegramPublisher;
 use App\Translation\DeepLClient;
 
@@ -38,6 +39,35 @@ $skipAi = isset($options['skip-ai']);
 $config = Config::getInstance();
 $alert = new EmailAlert($config);
 
+// Состояние пропавших тредов (SQLite): email-алерт только после N дней подряд
+$threadLabels = ['twg' => '/twg/', 'utwg' => '/utwg/'];
+$stateDbPath = $config->get('state_db_path');
+$stateStore = new StateStore(is_string($stateDbPath) && $stateDbPath !== '' ? $stateDbPath : null);
+$alertThreshold = max(1, (int)$config->get('thread_missing_alert_days', 3));
+
+$sendTelegramNotices = function (array $notices) use ($config, $isDryRun): void {
+    if (empty($notices)) {
+        return;
+    }
+    if ($isDryRun) {
+        echo "ℹ️ DRY RUN активен. Уведомления в Telegram пропущены:\n- " . implode("\n- ", $notices) . "\n";
+        return;
+    }
+    $publisher = new TelegramPublisher(
+        (string)$config->get('telegram_bot_token'),
+        (string)$config->get('telegram_chat_id'),
+        (bool)$config->get('telegram_disable_notification')
+    );
+    foreach ($notices as $notice) {
+        try {
+            $publisher->sendNotice($notice);
+            echo "✅ Уведомление отправлено в Telegram: {$notice}\n";
+        } catch (Throwable $e) {
+            echo "⚠️ Не удалось отправить уведомление в Telegram: " . $e->getMessage() . "\n";
+        }
+    }
+};
+
 $targetDate = $options['date'] ?? (new DateTimeImmutable('yesterday', new DateTimeZone((string)$config->get('timezone'))))->format('Y-m-d');
 
 echo "====================================================\n";
@@ -54,22 +84,46 @@ try {
     $catalogParser = new CatalogParser();
     $found = $catalogParser->findTargetThreads();
 
-    $missing = [];
-    if (empty($found['twg'])) {
-        $missing[] = '/twg/ (Tech Workers General)';
-    }
-    if (empty($found['utwg'])) {
-        $missing[] = '/utwg/ (Unemployable Tech Workers General)';
+    // Отслеживание дней подряд, когда тред не найден (SQLite)
+    $missingCodes = [];
+    foreach (['twg', 'utwg'] as $code) {
+        if (empty($found[$code])) {
+            $missingCodes[] = $code;
+        } else {
+            $stateStore->recordFound($code);
+        }
     }
 
-    if (!empty($missing)) {
-        echo "⚠️ Внимание: следующие треды не найдены: " . implode(', ', $missing) . "\n";
-        $alert->sendThreadNotFoundAlert($missing, 'https://boards.4chan.org/g/catalog');
+    $tgNotices = [];
+    $alertSent = false;
+
+    if (!empty($missingCodes)) {
+        $alertMissing = [];
+        foreach ($missingCodes as $code) {
+            $streak = $stateStore->recordMissing($code, $targetDate);
+            echo "⚠️ Тред {$threadLabels[$code]} не найден в каталоге (день {$streak} подряд).\n";
+            $tgNotices[] = "Тред {$threadLabels[$code]} сегодня был не найден.";
+
+            if ($streak >= $alertThreshold && $stateStore->shouldAlert($code, $alertThreshold)) {
+                $alertMissing[] = $threadLabels[$code];
+                $stateStore->markAlerted($code, $targetDate);
+            }
+        }
+
+        if (!empty($alertMissing)) {
+            echo "🚨 Треды отсутствуют {$alertThreshold} дня подряд, отправляю email-алерт: " . implode(', ', $alertMissing) . "\n";
+            $alert->sendThreadNotFoundAlert($alertMissing, 'https://boards.4chan.org/g/catalog', $alertThreshold);
+            $alertSent = true;
+        }
     }
+
+    // Ежедневное уведомление о пропавших тредах — в Telegram, а не на почту
+    $sendTelegramNotices($tgNotices);
 
     if (empty($found['twg']) && empty($found['utwg'])) {
-        echo "❌ Ни один целевой тред не найден в каталоге. Завершение работы.\n";
-        exit(1);
+        echo "❌ Ни один целевой тред не найден в каталоге. Дайджест сегодня не выпускается.\n";
+        // Код ошибки (1) — только если отправлен email-алерт, иначе успешное завершение
+        exit($alertSent ? 1 : 0);
     }
 
     // 2. Парсинг постов и картинок за вчерашний день

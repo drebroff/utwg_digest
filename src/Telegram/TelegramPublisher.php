@@ -61,6 +61,36 @@ class TelegramPublisher
         return $results;
     }
 
+    /**
+     * Send a short plain-text notice to the Telegram channel (no Markdown parsing).
+     * Used for service messages like "thread not found today".
+     *
+     * @param string $text
+     * @return array Returned message data from Telegram
+     * @throws RuntimeException
+     */
+    public function sendNotice(string $text): array
+    {
+        $url = sprintf(self::TELEGRAM_API_BASE, $this->botToken, 'sendMessage');
+
+        try {
+            $response = $this->httpClient->post($url, [
+                'json' => [
+                    'chat_id' => $this->chatId,
+                    'text' => $text,
+                    'disable_notification' => $this->disableNotification,
+                    'disable_web_page_preview' => true,
+                ],
+            ]);
+
+            return json_decode($response->getBody()->getContents(), true, 512, JSON_THROW_ON_ERROR);
+        } catch (GuzzleException $e) {
+            throw new RuntimeException('Не удалось отправить уведомление в Telegram: ' . $e->getMessage(), 0, $e);
+        } catch (\JsonException $e) {
+            throw new RuntimeException('Не удалось разобрать ответ Telegram: ' . $e->getMessage(), 0, $e);
+        }
+    }
+
     private function sendSingleMessage(string $text): array
     {
         $url = sprintf(self::TELEGRAM_API_BASE, $this->botToken, 'sendMessage');

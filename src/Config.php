@@ -59,6 +59,10 @@ class Config
             'alert_email_to' => $_ENV['ALERT_EMAIL_TO'] ?? '',
             'alert_email_from' => $_ENV['ALERT_EMAIL_FROM'] ?? 'alerts@utwg-digest.local',
             'smtp_dsn' => $_ENV['SMTP_DSN'] ?? '', // Brevo: smtp://<login>:<key>@smtp-relay.brevo.com:587
+
+            // Missing-thread alerting: email only after N consecutive missed days (daily notice goes to Telegram)
+            'thread_missing_alert_days' => (int)($_ENV['THREAD_MISSING_ALERT_DAYS'] ?? 3),
+            'state_db_path' => $_ENV['STATE_DB_PATH'] ?? null,
         ];
 
         date_default_timezone_set($this->data['timezone']);

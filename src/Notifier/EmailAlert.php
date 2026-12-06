@@ -41,19 +41,21 @@ class EmailAlert
     }
 
     /**
-     * Send alert about missing threads in catalog.
+     * Send alert about threads missing for several days in a row.
      */
-    public function sendThreadNotFoundAlert(array $missingTags, string $catalogUrl): void
+    public function sendThreadNotFoundAlert(array $missingTags, string $catalogUrl, int $daysInRow = 3): void
     {
         $tagsList = implode(', ', $missingTags);
-        $subject = "🚨 [4chan Digest Alert] Тред не найден: {$tagsList}";
-        
+        $subject = "🚨 [4chan Digest Alert] Тред не найден {$daysInRow} дня подряд: {$tagsList}";
+
         $body = "Здравствуйте!\n\n"
-            . "Бот дайджестов 4chan не смог обнаружить следующие целевые треды в каталоге /g/:\n"
+            . "Бот дайджестов 4chan обнаружил, что следующие целевые треды отсутствуют в каталоге /g/ "
+            . "уже {$daysInRow} дня подряд:\n"
             . "- " . implode("\n- ", $missingTags) . "\n\n"
             . "URL каталога: {$catalogUrl}\n"
             . "Время проверки: " . date('Y-m-d H:i:s T') . "\n\n"
-            . "Возможно, тред умер от бамплимита и еще не был перекатан, либо изменен формат заголовка.\n";
+            . "Возможно, тред умер от бамплимита и не был перекатан, либо изменился формат заголовка.\n"
+            . "Обратите внимание: ежедневные уведомления о пропаже треда на один день отправляются в Telegram-канал, а не на почту.\n";
 
         $this->send($subject, $body);
     }

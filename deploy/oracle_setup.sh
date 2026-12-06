@@ -34,7 +34,8 @@ sudo apt-get install -y \
     php8.3-mbstring \
     php8.3-xml \
     php8.3-gmp \
-    php8.3-sockets
+    php8.3-sockets \
+    php8.3-sqlite3
 
 # 4.1 Настройка лимитов памяти ядра для файберов MadelineProto/Revolt
 sudo sysctl -w vm.max_map_count=262144
