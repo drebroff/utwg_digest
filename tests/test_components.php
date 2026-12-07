@@ -30,29 +30,8 @@ assert(str_contains($cleaned, ">greentext line"), "Cleaned comment must have gre
 assert(str_contains($cleaned, "'test' & \"quote\""), "HTML entities must be decoded");
 echo "OK!\n";
 
-// Test 2: Lookback Context logic
-echo "2. Тест подтягивания родительского контекста по цитатам... ";
-// Test with a mock or real thread
-$dummyThread = [
-    'posts' => [
-        [
-            'no' => 100,
-            'time' => 1700000000 - 3600, // 1 hour before yesterday
-            'com' => 'I got laid off yesterday.',
-            'name' => 'Anon1',
-        ],
-        [
-            'no' => 101,
-            'time' => 1700000000 + 100, // yesterday
-            'com' => '>>100<br>Same here bro.',
-            'name' => 'Anon2',
-            'tim' => 1700000000123,
-            'ext' => '.png',
-        ],
-    ]
-];
-
-// Verify that PromptBuilder handles context posts
+// Test 2: Per-thread PromptBuilder (discussions + mood prompts, /twg/ and /utwg/ separated)
+echo "2. Тест раздельных промптов PromptBuilder (обсуждения + настроение)... ";
 $builder = new PromptBuilder();
 $twgMock = [
     'posts' => [
@@ -73,11 +52,101 @@ $utwgMock = [
     'images' => []
 ];
 
-$prompts = $builder->buildPrompts('2026-09-21', $twgMock, $utwgMock);
-assert(str_contains($prompts['user'], 'I got laid off yesterday.'), "User prompt must contain lookback parent context");
-assert(str_contains($prompts['user'], 'Same here bro.'), "User prompt must contain yesterday post");
-assert(str_contains($prompts['user'], 'Still no job.'), "User prompt must contain utwg post");
-assert(str_contains($prompts['system'], 'objective tech analyst'), "System prompt must have objective analyst persona");
+$discussionPrompts = $builder->buildDiscussionPrompts('twg', '2026-09-21', $twgMock);
+assert(str_contains($discussionPrompts['user'], 'I got laid off yesterday.'), "Discussion prompt must contain lookback parent context");
+assert(str_contains($discussionPrompts['user'], 'Same here bro.'), "Discussion prompt must contain yesterday post");
+assert(!str_contains($discussionPrompts['user'], 'Still no job.'), "Discussion prompt for /twg/ must NOT contain /utwg/ posts (separation)");
+assert(str_contains($discussionPrompts['system'], '/twg/ (Tech Workers General)'), "Discussion system prompt must describe /twg/");
+assert(str_contains($discussionPrompts['system'], 'STRICT JSON'), "Discussion system prompt must demand STRICT JSON");
+
+$moodPrompts = $builder->buildMoodPrompts('utwg', '2026-09-21', $utwgMock);
+assert(str_contains($moodPrompts['user'], 'Still no job.'), "Mood prompt must contain thread posts");
+assert(str_contains($moodPrompts['system'], '/utwg/ (Unemployable Tech Workers General)'), "Mood system prompt must describe /utwg/");
+assert(str_contains($moodPrompts['system'], 'slightly negative'), "Mood scale must be listed in system prompt");
+assert(str_contains($moodPrompts['system'], 'very highly positive'), "Mood scale must include the top grade");
+
+$unknownFailed = false;
+try {
+    $builder->buildDiscussionPrompts('unknown', '2026-09-21', $twgMock);
+} catch (RuntimeException $e) {
+    $unknownFailed = true;
+}
+assert($unknownFailed, "Unknown thread key must throw RuntimeException");
+echo "OK!\n";
+
+// Test 2b: ThreadDigestParser (2 functions: discussions + mood, separated per thread)
+echo "2b. Тест ThreadDigestParser (обсуждения + настроение, раздельно по тредам)... ";
+
+$mockAi = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        if (stripos($systemPrompt, 'sentiment analyst') !== false) {
+            return "```json\n{\"mood\": \"slightly negative\"}\n```";
+        }
+        return "```json\n{\"discussions\": [\"Anons debated return-to-office mandates and hybrid policy tradeoffs.\", \"Several devs compared remote salary tiers versus local market rates.\"]}\n```";
+    }
+};
+$parser = new \App\Ai\ThreadDigestParser($mockAi, new PromptBuilder());
+
+$discussions = $parser->extractMeaningfulDiscussions('twg', '2026-09-21', $twgMock);
+assert(count($discussions) === 2, "Must parse 2 discussions from fenced JSON");
+assert(str_contains($discussions[0], 'return-to-office'), "First discussion summary must match");
+assert(str_contains($discussions[1], 'salary tiers'), "Second discussion summary must match");
+
+$mood = $parser->detectOverallMood('utwg', '2026-09-21', $utwgMock);
+assert($mood === 'slightly negative', "Must parse mood from fenced JSON");
+
+// Empty discussions list is a valid answer
+$mockEmpty = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        return '{"discussions": []}';
+    }
+};
+$parserEmpty = new \App\Ai\ThreadDigestParser($mockEmpty, new PromptBuilder());
+assert($parserEmpty->extractMeaningfulDiscussions('utwg', '2026-09-21', $utwgMock) === [], "Empty discussions JSON must yield empty list");
+
+// Off-scale mood degrades to neutral
+$mockOffScale = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        return '{"mood": "quantum uncertain"}';
+    }
+};
+$parserOffScale = new \App\Ai\ThreadDigestParser($mockOffScale, new PromptBuilder());
+assert($parserOffScale->detectOverallMood('twg', '2026-09-21', $twgMock) === 'neutral', "Off-scale mood must degrade to neutral");
+
+// Unparseable mood must throw
+$mockGarbage = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        return 'I refuse to answer, sorry!';
+    }
+};
+$parserGarbage = new \App\Ai\ThreadDigestParser($mockGarbage, new PromptBuilder());
+$garbageFailed = false;
+try {
+    $parserGarbage->detectOverallMood('twg', '2026-09-21', $twgMock);
+} catch (RuntimeException $e) {
+    $garbageFailed = true;
+}
+assert($garbageFailed, "Unparseable mood must throw RuntimeException");
+echo "OK!\n";
+
+// Test 2c: ThreadDigestComposer (Russian templates + deterministic mood mapping)
+echo "2c. Тест ThreadDigestComposer (шаблоны сообщений + шкала настроений)... ";
+$composer = new \App\Digest\ThreadDigestComposer();
+
+assert($composer->moodToRussian('highly positive') === 'сильно позитивное', "highly positive must map correctly");
+assert($composer->moodToRussian('slightly negative') === 'слегка негативное', "slightly negative must map correctly");
+assert($composer->moodToRussian('VERY HIGHLY NEGATIVE') === 'крайне негативное', "Mood mapping must be case-insensitive");
+assert($composer->moodToRussian('nonsense') === 'нейтральное', "Unknown mood must fall back to neutral");
+
+$digest = $composer->composeDigest('/twg/', '2026-09-21', ['Первое обсуждение.', 'Второе обсуждение.'], 'positive');
+assert(str_contains($digest, '🗓 Дайджест /twg/ за 2026-09-21'), "Digest must have header");
+assert(str_contains($digest, 'Вчера в /twg/ прошли содержательные обсуждения:'), "Digest must have intro line");
+assert(str_contains($digest, '1. Первое обсуждение.'), "Digest must have numbered discussions");
+assert(str_contains($digest, 'Общее настроение треда: позитивное.'), "Digest must end with mood line");
+
+$vibes = $composer->composeVibesOnly('/utwg/', '2026-09-21', 'slightly negative');
+assert(str_contains($vibes, 'Содержательных обсуждений вчера в /utwg/ не обнаружено'), "Vibes message must state no discussions");
+assert(str_contains($vibes, 'слегка негативное'), "Vibes message must carry the mood");
 echo "OK!\n";
 
 // Test 3: Telegram Publisher splitting logic
@@ -116,6 +185,23 @@ $mockGuzzle = new Client(['handler' => $handlerStack]);
 $clientWithMock = new DeepLClient('test-key:fx', null, $mockGuzzle);
 $translated = $clientWithMock->translate('Good morning, code monkeys!', 'RU', 'EN');
 assert($translated === 'Доброе утро, погромисты!', "Translated text must match mock response");
+echo "OK!\n";
+
+// Test 4b: DeepLClient::translateBatch (один запрос на список текстов)
+echo "4b. Тест DeepLClient::translateBatch (батч с сохранением позиций)... ";
+$batchMock = new MockHandler([
+    new Response(200, [], json_encode([
+        'translations' => [
+            ['detected_source_language' => 'EN', 'text' => 'Аноны спорили о возврате в офис.'],
+            ['detected_source_language' => 'EN', 'text' => 'Несколько девов сравнивали зарплаты.'],
+        ]
+    ]))
+]);
+$batchClient = new DeepLClient('test-key:fx', null, new Client(['handler' => HandlerStack::create($batchMock)]));
+$batch = $batchClient->translateBatch(['Anons debated RTO.', '', 'Several devs compared salaries.'], 'RU', 'EN');
+assert($batch[0] === 'Аноны спорили о возврате в офис.', "First text must be translated");
+assert($batch[1] === '', "Empty text must stay empty and keep its position");
+assert($batch[2] === 'Несколько девов сравнивали зарплаты.', "Third text must keep its position");
 echo "OK!\n";
 
 // Test 5: DrupalPromptBuilder formatting & prompts

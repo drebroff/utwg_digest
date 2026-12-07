@@ -6,9 +6,11 @@ require __DIR__ . '/vendor/autoload.php';
 
 use App\Ai\AiFactory;
 use App\Ai\PromptBuilder;
+use App\Ai\ThreadDigestParser;
 use App\Chan\CatalogParser;
 use App\Chan\ThreadParser;
 use App\Config;
+use App\Digest\ThreadDigestComposer;
 use App\Notifier\EmailAlert;
 use App\Storage\StateStore;
 use App\Telegram\TelegramPublisher;
@@ -126,96 +128,112 @@ try {
         exit($alertSent ? 1 : 0);
     }
 
-    // 2. Парсинг постов и картинок за вчерашний день
+    // 2. Общие зависимости раздельных пайплайнов
     $threadParser = new ThreadParser(null, (string)$config->get('timezone'));
+    $composer = new ThreadDigestComposer();
 
-    $twgData = ['posts' => [], 'context_posts' => [], 'images' => [], 'thread_no' => 0];
-    if (!empty($found['twg'])) {
-        $twgThread = $found['twg'][0];
-        echo "📥 Парсинг /twg/ (тред #{$twgThread['no']}) за {$targetDate}...\n";
-        $twgData = $threadParser->parseThreadForDate($twgThread['no'], $targetDate);
-        echo "   -> Найдено постов за вчера: " . count($twgData['posts']) . "\n";
-        echo "   -> Подтянуто контекстных родительских постов: " . count($twgData['context_posts']) . "\n";
-        echo "   -> Найдено картинок за вчера: " . count($twgData['images']) . "\n";
+    $deeplClient = null;
+    if ($config->has('deepl_api_key')) {
+        $deeplClient = new DeepLClient((string)$config->get('deepl_api_key'));
     }
+    $deeplTargetLang = (string)$config->get('deepl_target_lang', 'RU');
 
-    $utwgData = ['posts' => [], 'context_posts' => [], 'images' => [], 'thread_no' => 0];
-    if (!empty($found['utwg'])) {
-        $utwgThread = $found['utwg'][0];
-        echo "📥 Парсинг /utwg/ (тред #{$utwgThread['no']}) за {$targetDate}...\n";
-        $utwgData = $threadParser->parseThreadForDate($utwgThread['no'], $targetDate);
-        echo "   -> Найдено постов за вчера: " . count($utwgData['posts']) . "\n";
-        echo "   -> Подтянуто контекстных родительских постов: " . count($utwgData['context_posts']) . "\n";
-        echo "   -> Найдено картинок за вчера: " . count($utwgData['images']) . "\n";
-    }
-
-    $totalPosts = count($twgData['posts']) + count($utwgData['posts']);
-    if ($totalPosts === 0) {
-        echo "⚠️ Суммарно 0 постов за вчерашний день во всех тредах. Выжимку делать не из чего.\n";
-        exit(0);
-    }
-
-    // 3. Объединение изображений за вчерашний день
-    $allImages = array_merge($twgData['images'], $utwgData['images']);
-    echo "\n🖼 Всего картинок за вчерашний день по обоим тредам: " . count($allImages) . "\n";
-
-    // 4. Генерация дайджеста через ИИ
-    $digestText = '';
+    $threadDigestParser = null;
     if (!$skipAi) {
-        echo "\n🧠 Генерация англоязычного дайджеста через AI (" . $config->get('ai_provider') . ")...\n";
-        
-        $promptBuilder = new PromptBuilder();
-        $prompts = $promptBuilder->buildPrompts($targetDate, $twgData, $utwgData);
+        $threadDigestParser = new ThreadDigestParser(AiFactory::create($config), new PromptBuilder());
+    }
 
-        $aiClient = AiFactory::create($config);
-        $englishDigest = $aiClient->generateDigest($prompts['system'], $prompts['user']);
-        echo "✅ Англоязычный дайджест успешно сгенерирован (" . mb_strlen($englishDigest) . " символов).\n";
+    $publisher = null;
+    if (!$isDryRun) {
+        $publisher = new TelegramPublisher(
+            (string)$config->get('telegram_bot_token'),
+            (string)$config->get('telegram_chat_id'),
+            (bool)$config->get('telegram_disable_notification')
+        );
+    }
 
-        echo "\n------------------- [АНГЛОЯЗЫЧНЫЙ ДАЙДЖЕСТ (AI)] -------------------\n";
-        echo $englishDigest . "\n";
-        echo "--------------------------------------------------------------------\n\n";
+    // 3. Раздельная обработка тредов: /twg/ и /utwg/ никак не смешиваются
+    $published = 0;
+    foreach (['twg', 'utwg'] as $code) {
+        if (empty($found[$code])) {
+            continue; // Отсутствующий тред уже обработан уведомлениями выше
+        }
+        $thread = $found[$code][0];
+        $label = $threadLabels[$code];
 
-        // 4.1 Перевод на русский язык через DeepL
-        if ($config->has('deepl_api_key')) {
-            echo "🌐 Перевод дайджеста на русский язык через DeepL API...\n";
-            $deeplClient = new DeepLClient((string)$config->get('deepl_api_key'));
-            $targetLang = (string)$config->get('deepl_target_lang', 'RU');
-            $digestText = $deeplClient->translate($englishDigest, $targetLang, 'EN');
-            echo "✅ Дайджест успешно переведен на {$targetLang} (" . mb_strlen($digestText) . " символов).\n";
+        echo "\n" . str_repeat('=', 60) . "\n";
+        echo "📦 Тред {$label} (№{$thread['no']})\n";
 
-            echo "\n------------------- [ИТОГОВЫЙ ДАЙДЖЕСТ (DeepL / RU)] -------------------\n";
-            echo $digestText . "\n";
-            echo "------------------------------------------------------------------------\n\n";
+        echo "📥 Парсинг {$label} за {$targetDate}...\n";
+        $data = $threadParser->parseThreadForDate((int)$thread['no'], $targetDate);
+        echo "   -> Постов за вчера: " . count($data['posts'])
+            . " | контекстных: " . count($data['context_posts'])
+            . " | картинок: " . count($data['images']) . "\n";
+
+        if (count($data['posts']) === 0) {
+            echo "⚠️ Вчера в {$label} не было постов — данных для дайджеста нет.\n";
+            $sendTelegramNotices(["Вчера в треде {$label} не было ни одного поста ({$targetDate})."]);
+            continue;
+        }
+
+        // 3.1 Генерация дайджеста треда через ИИ (раздельно)
+        if ($skipAi) {
+            echo "⏭️ [--skip-ai] Вызов ИИ для {$label} пропущен.\n";
+            $digestText = "🗓 Дайджест {$label} за {$targetDate}\n\n(Генерация ИИ пропущена через --skip-ai)";
         } else {
-            echo "⚠️ DEEPL_API_KEY не задан в .env. Публикуется оригинальный англоязычный дайджест.\n";
-            $digestText = $englishDigest;
+            try {
+                echo "🧠 [{$label}] Поиск содержательных обсуждений за {$targetDate}...\n";
+                $discussions = $threadDigestParser->extractMeaningfulDiscussions($code, $targetDate, $data);
+                echo "   -> Обсуждений найдено: " . count($discussions) . "\n";
+
+                echo "🧠 [{$label}] Оценка общего настроения треда...\n";
+                $mood = $threadDigestParser->detectOverallMood($code, $targetDate, $data);
+                echo "   -> Настроение: {$mood}\n";
+
+                if ($deeplClient !== null && $discussions !== []) {
+                    echo "🌐 [{$label}] Перевод " . count($discussions) . " выжимок через DeepL...\n";
+                    try {
+                        $discussions = $deeplClient->translateBatch($discussions, $deeplTargetLang, 'EN');
+                    } catch (Throwable $e) {
+                        echo "⚠️ [{$label}] DeepL недоступен, выжимки останутся на английском: " . $e->getMessage() . "\n";
+                    }
+                }
+
+                if ($discussions === []) {
+                    $digestText = $composer->composeVibesOnly($label, $targetDate, $mood);
+                } else {
+                    $digestText = $composer->composeDigest($label, $targetDate, $discussions, $mood);
+                }
+
+                echo "\n------------------- [ДАЙДЖЕСТ {$label}] -------------------\n";
+                echo $digestText . "\n";
+                echo "-------------------------------------------------------------\n\n";
+            } catch (Throwable $e) {
+                echo "❌ [{$label}] Не удалось сгенерировать дайджест: " . $e->getMessage() . "\n";
+                $sendTelegramNotices(["Не удалось сгенерировать дайджест для {$label} за {$targetDate}."]);
+                continue;
+            }
         }
-    } else {
-        $digestText = "🗓 **DAILY DIGEST for {$targetDate}**\n\n(AI generation skipped via --skip-ai flag)";
+
+        // 3.2 Публикация дайджеста треда + картинок именно этого треда
+        if ($isDryRun) {
+            echo "ℹ️ [{$label}] DRY RUN: публикация пропущена (1 текст + "
+                . ceil(count($data['images']) / 10) . " медиагрупп(ы)).\n";
+        } else {
+            echo "📤 [{$label}] Публикация дайджеста в Telegram...\n";
+            $publisher->sendDigest($digestText);
+            echo "✅ [{$label}] Дайджест опубликован!\n";
+
+            if (!empty($data['images'])) {
+                echo "📤 [{$label}] Отправка " . count($data['images']) . " картинок альбомами...\n";
+                $sentImages = $publisher->sendMediaAlbums($data['images']);
+                echo "✅ [{$label}] Отправлено картинок: {$sentImages}\n";
+            }
+        }
+        $published++;
     }
 
-    // 5. Публикация в Telegram
-    if ($isDryRun) {
-        echo "ℹ️ DRY RUN активен. Отправка в Telegram пропущена.\n";
-        echo "Будет отправлено постов: 1 текст + " . ceil(count($allImages) / 10) . " медиагрупп(ы).\n";
-    } else {
-        echo "📤 Публикация дайджеста в Telegram-канал...\n";
-        $botToken = (string)$config->get('telegram_bot_token');
-        $chatId = (string)$config->get('telegram_chat_id');
-        $disableNotif = (bool)$config->get('telegram_disable_notification');
-
-        $publisher = new TelegramPublisher($botToken, $chatId, $disableNotif);
-        $publisher->sendDigest($digestText);
-        echo "✅ Текстовый дайджест опубликован!\n";
-
-        if (!empty($allImages)) {
-            echo "📤 Отправка " . count($allImages) . " картинок альбомами...\n";
-            $sentImages = $publisher->sendMediaAlbums($allImages);
-            echo "✅ Отправлено картинок: {$sentImages}!\n";
-        }
-    }
-
-    echo "\n🎉 Успешно завершено!\n";
+    echo "\n🎉 Успешно завершено! Дайджестов опубликовано: {$published}.\n";
 } catch (Throwable $e) {
     echo "\n❌ КРИТИЧЕСКАЯ ОШИБКА: " . $e->getMessage() . "\n";
     echo $e->getTraceAsString() . "\n";

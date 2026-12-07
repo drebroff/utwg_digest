@@ -4,80 +4,130 @@ declare(strict_types=1);
 
 namespace App\Ai;
 
+use RuntimeException;
+
+/**
+ * Per-thread prompt builder for the split /twg/ & /utwg/ digest pipelines.
+ *
+ * Every prompt targets exactly ONE thread, so LLM analysis of /twg/ and
+ * /utwg/ never mixes: each thread gets its own discussions pass and its
+ * own mood pass.
+ */
 class PromptBuilder
 {
     private const MAX_POSTS_PER_THREAD = 35;
     private const MAX_POST_CHARS = 450;
 
+    /** Canonical mood scale the LLM must pick exactly one value from. */
+    public const MOOD_SCALE = [
+        'very highly negative',
+        'highly negative',
+        'negative',
+        'slightly negative',
+        'neutral',
+        'slightly positive',
+        'positive',
+        'highly positive',
+        'very highly positive',
+    ];
+
+    private const THREAD_META = [
+        'twg' => [
+            'title' => '/twg/ (Tech Workers General)',
+            'about' => 'employed tech workers: workplaces, management, code, career progression, compensation, overemployment, layoffs',
+        ],
+        'utwg' => [
+            'title' => '/utwg/ (Unemployable Tech Workers General)',
+            'about' => 'unemployed tech workers and job seekers: hiring market conditions, interviews, resumes, leetcode, career pivots',
+        ],
+    ];
+
     /**
-     * Builds system and user prompt for LLM to produce a dry, structured factual analytical digest.
-     * Extracts meaningful discussions with an overview of sentiments and trends without post IDs.
+     * Prompts for the FIRST parser function: meaningful post detection from
+     * yesterday + one short sentence of summary per discussion.
      *
+     * @param string $threadKey 'twg'|'utwg'
      * @param string $targetDate YYYY-MM-DD
-     * @param array $twgData Parsed data for /twg/
-     * @param array $utwgData Parsed data for /utwg/
+     * @param array<string, mixed> $threadData Thread data from ThreadParser
      * @return array{system: string, user: string}
      */
-    public function buildPrompts(string $targetDate, array $twgData, array $utwgData): array
+    public function buildDiscussionPrompts(string $threadKey, string $targetDate, array $threadData): array
     {
+        $meta = $this->threadMeta($threadKey);
+
         $system = <<<SYSTEM
-You are an objective tech analyst. Your task is to provide a clear, dry, structured, and factual summary of yesterday's meaningful discussions in two 4chan /g/ threads:
-1. /twg/ (Tech Workers General) — employed tech workers discussing workplaces, management, code, career progression, and compensation.
-2. /utwg/ (Unemployable Tech Workers General) — job seekers and unemployed individuals discussing hiring market conditions, interviews, resumes, and career pivots.
+You are an objective tech analyst. Analyze yesterday's posts of a single 4chan /g/ thread:
+{$meta['title']} — {$meta['about']}.
+
+Your ONLY task: detect MEANINGFUL DISCUSSIONS in yesterday's posts below.
+A meaningful discussion is a substantive exchange or a notable single-topic thread of thought
+(several anons debating RTO mandates, salary tiers, layoffs, interview processes, tech stacks, etc.).
+Ignore spam, one-word replies and flame bait that went nowhere — UNLESS such posts sparked a real discussion.
 
 CRITICAL RULES:
-1. TONE — DRY, OBJECTIVE & FACTUAL: No tabloid sensationalism, no yellow-press theatrics, no sarcasm, and no editorial bias. Focus strictly on substantive arguments, concrete topics, and factual discussion points.
-2. NO POST NUMBERS OR POST IDs: Absolutely no post numbers like #109872859, no "post 123", no IDs. Refer to participants neutrally: "one developer", "a senior engineer", "a job applicant", "several participants", "one commenter".
-3. STRUCTURE:
-   - Start with a clean header: 🗓 **DAILY DIGEST for {$targetDate}**
-   - Introduce the main meaningful discussions identified (typically 3 to 4 core topics across the threads).
-   - Detail each topic:
-     **1. [Topic Title]**
-     Summary of what was discussed, the conflicting viewpoints, arguments, and notable observations.
-     **2. [Topic Title]**
-     ...
-     **3. [Topic Title]**
-     ...
-   - Conclude with a clear summary section:
-     **Summary: Overall Sentiment & Key Trends**
-     - Workplace / Employee sentiment: ...
-     - Job Market / Hiring trends: ...
-4. LENGTH: Strictly BETWEEN 1500 AND 2300 CHARACTERS! This is critical because translation into Russian expands the text by 15-20%, and the final translated text MUST fit within a single Telegram message (under 3800 characters). Be concise, dense, and avoid fluff.
-5. LANGUAGE: Write completely in ENGLISH.
-
-DESIRED STRUCTURE EXAMPLE:
-🗓 **DAILY DIGEST for {$targetDate}**
-
-Across yesterday's /twg/ and /utwg/ threads, several meaningful discussions took place:
-
-**1. [First Discussion Topic]**
-Participants discussed... One engineer pointed out that... Others noted that...
-
-**2. [Second Discussion Topic]**
-The focus was on... Key arguments included...
-
-**3. [Third Discussion Topic]**
-Commenters debated... The consensus appeared to be...
-
-**Summary: Overall Sentiment & Trends**
-- **Employed Tech Workers (/twg/):** [Summary of sentiment, concerns, and workplace issues]
-- **Job Seekers & Market (/utwg/):** [Summary of hiring dynamics, search difficulties, and emerging trends]
+1. Summarize EACH discussion in EXACTLY ONE short sentence: dry, factual, no sarcasm, no editorial bias.
+2. NO POST NUMBERS OR POST IDs: never mention #109872859 or "post 123". Refer to participants neutrally:
+   "one developer", "several commenters", "a job applicant".
+3. OUTPUT FORMAT — STRICT JSON ONLY, no markdown fences, no text before or after:
+   {"discussions": ["First discussion in one sentence.", "Second discussion in one sentence."]}
+   If there are NO meaningful discussions at all, return exactly: {"discussions": []}
+4. Typically 1-5 discussions; include only genuinely meaningful ones.
+5. Write entirely in ENGLISH.
 SYSTEM;
 
-        $user = "Digest date: {$targetDate}\n\n";
-        $user .= "==================== [THREAD 1: /twg/ Tech Workers General] ====================\n";
-        $user .= $this->formatThreadContent($twgData);
-        $user .= "\n\n";
-
-        $user .= "==================== [THREAD 2: /utwg/ Unemployable Tech Workers General] ====================\n";
-        $user .= $this->formatThreadContent($utwgData);
-        $user .= "\n\n";
-
-        $user .= "Provide a dry, structured, and factual analytical summary of yesterday's meaningful discussions following the rules in the system prompt. Group by key discussions, followed by an overall sentiment and trends summary. STRICTLY NO POST NUMBERS OR IDs! Write entirely in ENGLISH.";
+        $user = "Thread: {$meta['title']}\nDigest date: {$targetDate}\n\n";
+        $user .= $this->formatThreadContent($threadData);
+        $user .= "\n\nDetect the meaningful discussions of this thread and return STRICT JSON "
+            . '{"discussions": [...]}' . " with exactly one sentence per discussion. English only.";
 
         return ['system' => $system, 'user' => $user];
     }
 
+    /**
+     * Prompts for the SECOND parser function: overall mood detection of ONE
+     * thread from ALL yesterday's messages — even single stray posts carry
+     * mood, so the mood must be gradable when discussions are absent too.
+     *
+     * @param string $threadKey 'twg'|'utwg'
+     * @param string $targetDate YYYY-MM-DD
+     * @param array<string, mixed> $threadData Thread data from ThreadParser
+     * @return array{system: string, user: string}
+     */
+    public function buildMoodPrompts(string $threadKey, string $targetDate, array $threadData): array
+    {
+        $meta = $this->threadMeta($threadKey);
+
+        $scale = implode("\n - ", self::MOOD_SCALE);
+
+        $system = <<<SYSTEM
+You are a sentiment analyst for a single 4chan /g/ thread:
+{$meta['title']} — {$meta['about']}.
+
+Your ONLY task: grade the OVERALL MOOD of yesterday's messages in this thread.
+The mood reflects the general vibes of ALL messages — even single stray posts carry mood
+(one bitter rant, one excited offer story, depressive NEETposting, calm neutral tech talk, etc.).
+Do NOT summarize topics; grade ONLY the emotional tone of the thread as a whole.
+
+GRADE THE MOOD ON THIS EXACT SCALE (pick EXACTLY ONE value, lowercased):
+ - {$scale}
+
+RULES:
+1. OUTPUT FORMAT — STRICT JSON ONLY, no markdown fences, no text before or after:
+   {"mood": "<one value from the scale>"}
+2. Write entirely in ENGLISH. Output ONLY the JSON.
+SYSTEM;
+
+        $user = "Thread: {$meta['title']}\nDigest date: {$targetDate}\n\n";
+        $user .= $this->formatThreadContent($threadData);
+        $user .= "\n\nGrade the overall mood of these messages on the scale above and return STRICT JSON "
+            . '{"mood": "..."}' . ". English only.";
+
+        return ['system' => $system, 'user' => $user];
+    }
+
+    /**
+     * @param array<string, mixed> $data Thread data (posts, context_posts)
+     */
     private function formatThreadContent(array $data): string
     {
         $lines = [];
@@ -116,6 +166,18 @@ SYSTEM;
         }
 
         return implode("\n", $lines);
+    }
+
+    /**
+     * @param array<string, array{title: string, about: string}> $threadKey
+     */
+    private function threadMeta(string $threadKey): array
+    {
+        if (!isset(self::THREAD_META[$threadKey])) {
+            throw new RuntimeException("Unknown thread key: '{$threadKey}'. Expected one of: twg, utwg.");
+        }
+
+        return self::THREAD_META[$threadKey];
     }
 
     private function truncate(string $text, int $maxChars): string
