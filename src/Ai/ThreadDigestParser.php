@@ -17,9 +17,15 @@ use RuntimeException;
  *
  * Both functions run against exactly ONE thread ('twg'|'utwg'), so the
  * output for /twg/ and /utwg/ is fully separated.
+ *
+ * Response parsing is defensive: real-world models sometimes wrap JSON in
+ * markdown fences, double-encode it (the whole JSON as a single quoted
+ * string), or answer in plain prose — all of those are handled here.
  */
 class ThreadDigestParser
 {
+    private const MAX_UNWRAP_DEPTH = 4;
+
     public function __construct(
         private AiClientInterface $aiClient,
         private PromptBuilder $promptBuilder,
@@ -66,25 +72,21 @@ class ThreadDigestParser
         $json = $this->stripFences($raw);
         $decoded = $this->jsonDecode($json);
 
-        if (is_array($decoded)) {
-            $list = isset($decoded['discussions']) && is_array($decoded['discussions'])
+        // JSON-shaped answer (object, list, or a double-encoded JSON string):
+        // it is authoritative — unwrap it fully and return the result.
+        if (is_array($decoded) || is_string($decoded)) {
+            $list = is_array($decoded) && array_key_exists('discussions', $decoded) && is_array($decoded['discussions'])
                 ? $decoded['discussions']
                 : $decoded;
 
-            $summaries = [];
-            foreach ($list as $item) {
-                if (is_string($item) && trim($item) !== '') {
-                    $summaries[] = trim($item);
-                }
-            }
+            $summaries = is_array($list)
+                ? $this->flattenSummaries($list)
+                : $this->unwrapSummaryItem($list);
 
-            // {"discussions": []} is a valid "no discussions" answer
-            if (array_key_exists('discussions', $decoded) || $summaries !== []) {
-                return $summaries;
-            }
+            return $this->normalizeNoDiscussionsAnswer($summaries);
         }
 
-        // Fallback for weaker models: one summary per non-empty line
+        // Plain-prose fallback: one summary per non-empty line
         $lines = preg_split('/\r?\n/', $json) ?: [];
         $summaries = [];
         foreach ($lines as $line) {
@@ -99,22 +101,27 @@ class ThreadDigestParser
             throw new RuntimeException('Could not parse discussion summaries from LLM response: ' . mb_substr($raw, 0, 300));
         }
 
-        return $summaries;
+        return $this->normalizeNoDiscussionsAnswer($summaries);
     }
 
     private function parseMoodResponse(string $raw): string
     {
         $json = $this->stripFences($raw);
-
-        $mood = null;
         $decoded = $this->jsonDecode($json);
 
+        // Unwrap double-encoded JSON strings ('"{\"mood\": ...}"')
+        $depth = 0;
+        while (is_string($decoded) && $depth++ < self::MAX_UNWRAP_DEPTH && preg_match('/^[\{\["\']/', trim($decoded))) {
+            $decoded = $this->jsonDecode(trim($decoded));
+        }
+
+        $mood = null;
         if (is_array($decoded)) {
-            if (isset($decoded['mood']) && is_string($decoded['mood'])) {
-                $mood = $decoded['mood'];
+            if (isset($decoded['mood']) && (is_string($decoded['mood']) || is_numeric($decoded['mood']))) {
+                $mood = trim((string)$decoded['mood']);
             }
         } elseif (is_string($decoded)) {
-            $mood = $decoded;
+            $mood = trim($decoded, " \t\n\r\"'");
         }
 
         if ($mood === null && preg_match('/(?:mood|tone|настроение)\s*[:=]\s*"?([a-zA-Z][a-zA-Z\s\-]+)"?/i', $json, $matches)) {
@@ -132,6 +139,93 @@ class ThreadDigestParser
         }
 
         return $normalized;
+    }
+
+    /**
+     * Recursively flatten raw LLM items into plain summary strings.
+     *
+     * Handles nested arrays, {"discussions": [...]} blobs and
+     * double-encoded JSON strings.
+     *
+     * @param array<int|string, mixed> $items
+     * @return array<int, string>
+     */
+    private function flattenSummaries(array $items): array
+    {
+        $summaries = [];
+        foreach ($items as $item) {
+            foreach ($this->unwrapSummaryItem($item) as $text) {
+                if ($text !== '') {
+                    $summaries[] = $text;
+                }
+            }
+        }
+
+        return $summaries;
+    }
+
+    /**
+     * Unwrap a single raw LLM item into plain summary strings.
+     *
+     * @return array<int, string>
+     */
+    private function unwrapSummaryItem(mixed $item): array
+    {
+        if (is_array($item)) {
+            if (array_key_exists('discussions', $item) && is_array($item['discussions'])) {
+                return $this->flattenSummaries($item['discussions']);
+            }
+            if (array_key_exists('summary', $item) && is_string($item['summary'])) {
+                return $this->unwrapSummaryItem($item['summary']);
+            }
+            if (array_key_exists('discussion', $item) && is_string($item['discussion'])) {
+                return $this->unwrapSummaryItem($item['discussion']);
+            }
+            if (array_is_list($item)) {
+                return $this->flattenSummaries($item);
+            }
+
+            return [];
+        }
+
+        if (!is_string($item)) {
+            return [];
+        }
+
+        $trimmed = trim($item);
+        if ($trimmed === '') {
+            return [];
+        }
+
+        // Double-encoded JSON string — unwrap one level deeper
+        if (preg_match('/^[\{\["\']/', $trimmed)) {
+            $decoded = $this->jsonDecode($trimmed);
+            if (is_array($decoded) || is_string($decoded)) {
+                return $this->unwrapSummaryItem($decoded);
+            }
+        }
+
+        return [trim($trimmed, " \t\n\r\"'")];
+    }
+
+    /**
+     * Some models answer in prose instead of the required JSON — recognize
+     * the explicit "no discussions" answer and normalize it to an empty list.
+     *
+     * @param array<int, string> $summaries
+     * @return array<int, string>
+     */
+    private function normalizeNoDiscussionsAnswer(array $summaries): array
+    {
+        if (count($summaries) !== 1) {
+            return $summaries;
+        }
+
+        if (preg_match('/\b(no|none|zero)\b[^\n]{0,60}\bdiscussions?\b/i', $summaries[0])) {
+            return [];
+        }
+
+        return $summaries;
     }
 
     /**

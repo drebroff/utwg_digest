@@ -127,6 +127,45 @@ try {
     $garbageFailed = true;
 }
 assert($garbageFailed, "Unparseable mood must throw RuntimeException");
+// Модель вернула ВЕСЬ JSON одной строкой (двойное кодирование)
+$mockDoubleEncoded = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        $inner = json_encode(['discussions' => ['Anons debated RTO mandates.', 'Devs compared remote salary tiers.']], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        return json_encode($inner); // "{\"discussions\": [...]}"
+    }
+};
+$parserDouble = new \App\Ai\ThreadDigestParser($mockDoubleEncoded, new PromptBuilder());
+$double = $parserDouble->extractMeaningfulDiscussions('twg', '2026-09-21', $twgMock);
+assert(count($double) === 2, "Double-encoded JSON must unwrap to 2 discussions, got " . count($double));
+assert($double[0] === 'Anons debated RTO mandates.', "First unwrapped discussion must match");
+assert($double[1] === 'Devs compared remote salary tiers.', "Second unwrapped discussion must match");
+
+// Элемент списка сам оказался JSON-блобом
+$mockNestedBlob = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        if (stripos($systemPrompt, 'sentiment analyst') !== false) {
+            return json_encode(json_encode(['mood' => 'highly positive']));
+        }
+        $blob = json_encode(['discussions' => ['A.', 'B.']], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        return json_encode(['discussions' => [$blob]]);
+    }
+};
+$parserNested = new \App\Ai\ThreadDigestParser($mockNestedBlob, new PromptBuilder());
+$nested = $parserNested->extractMeaningfulDiscussions('utwg', '2026-09-21', $utwgMock);
+assert($nested === ['A.', 'B.'], "JSON blob inside discussions list must be flattened, got: " . json_encode($nested));
+
+// Настроение тоже пришло двойным кодированием
+$nestedMood = $parserNested->detectOverallMood('twg', '2026-09-21', $twgMock);
+assert($nestedMood === 'highly positive', "Double-encoded mood JSON must unwrap, got '{$nestedMood}'");
+
+// Прозаический ответ "нет обсуждений" должен нормализоваться в пустой список
+$mockProseNone = new class implements \App\Ai\AiClientInterface {
+    public function generateDigest(string $systemPrompt, string $userPrompt): string {
+        return 'No meaningful discussions found yesterday.';
+    }
+};
+$parserProse = new \App\Ai\ThreadDigestParser($mockProseNone, new PromptBuilder());
+assert($parserProse->extractMeaningfulDiscussions('twg', '2026-09-21', $twgMock) === [], "Prose 'no discussions' answer must yield empty list");
 echo "OK!\n";
 
 // Test 2c: ThreadDigestComposer (Russian templates + deterministic mood mapping)
