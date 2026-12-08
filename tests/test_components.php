@@ -359,5 +359,52 @@ assert(str_contains($caughtMessage, '"completion_tokens":4096'), "Error must inc
 assert(str_contains($caughtMessage, 'Raw response:'), "Error must include raw response");
 echo "OK!\n";
 
+// Test 8: CatalogParser subject priority (/twg/ OP mentioning /utwg/ in body)
+echo "8. Тест CatalogParser (разделение /twg/ и /utwg/)... ";
+$catalogMock = new MockHandler([
+    new Response(200, [], json_encode([
+        [
+            'page' => 1,
+            'threads' => [
+                [
+                    'no' => 110522952,
+                    'sub' => '/twg/ - Tech Workers General',
+                    'com' => 'Career Advice<br>People who will be going to /utwg/ shortly - https://layoffs.fyi',
+                    'replies' => 120,
+                ],
+                [
+                    'no' => 110515848,
+                    'sub' => '/utwg/ - Unemployable Tech Workers General',
+                    'com' => 'previous &gt;&gt;110463997',
+                    'replies' => 80,
+                ],
+                [
+                    'no' => 999999001,
+                    'sub' => '',
+                    'com' => 'Welcome to /utwg/ - Unemployable Tech Workers General',
+                    'replies' => 10,
+                ],
+                [
+                    'no' => 999999002,
+                    'sub' => 'General thread',
+                    'com' => 'Welcome to /twg/ - Tech Workers General',
+                    'replies' => 15,
+                ],
+            ],
+        ],
+    ])),
+]);
+$catalogHttpClient = new Client(['handler' => HandlerStack::create($catalogMock)]);
+$catalogParser = new CatalogParser($catalogHttpClient);
+$foundThreads = $catalogParser->findTargetThreads();
+
+assert(count($foundThreads['twg']) === 2, 'Expected 2 /twg/ threads');
+assert($foundThreads['twg'][0]['no'] === 110522952, '/twg/ thread mentioning /utwg/ in OP body must be classified as twg');
+assert($foundThreads['twg'][1]['no'] === 999999002, 'Comment-only /twg/ thread must be classified as twg');
+assert(count($foundThreads['utwg']) === 2, 'Expected 2 /utwg/ threads');
+assert($foundThreads['utwg'][0]['no'] === 110515848, '/utwg/ subject must be classified as utwg');
+assert($foundThreads['utwg'][1]['no'] === 999999001, 'Comment-only /utwg/ thread must be classified as utwg');
+echo "OK!\n";
+
 echo "\n🎉 Все тесты компонентов успешно пройдены!\n";
 

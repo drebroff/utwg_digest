@@ -48,16 +48,26 @@ class CatalogParser
             foreach ($page['threads'] as $thread) {
                 $sub = (string)($thread['sub'] ?? '');
                 $com = (string)($thread['com'] ?? '');
-                $fullText = $sub . ' ' . $com;
 
-                // Match /utwg/ (Unemployable Tech Workers General)
-                if ($this->isUtwg($sub, $com)) {
+                // Subject has priority: a /twg/ OP body mentioning /utwg/ (e.g. a link)
+                // must not cause the thread to be misclassified as /utwg/.
+                if ($this->matchesUtwgSubject($sub)) {
                     $results['utwg'][] = $this->formatThreadSummary($thread);
-                    continue; // An utwg thread should not be counted as a regular twg thread
+                    continue;
                 }
 
-                // Match /twg/ (Tech Workers General)
-                if ($this->isTwg($sub, $com)) {
+                if ($this->matchesTwgSubject($sub)) {
+                    $results['twg'][] = $this->formatThreadSummary($thread);
+                    continue;
+                }
+
+                // Fallback to OP comment when subject does not identify either thread
+                if ($this->matchesUtwgComment($com)) {
+                    $results['utwg'][] = $this->formatThreadSummary($thread);
+                    continue;
+                }
+
+                if ($this->matchesTwgComment($com)) {
                     $results['twg'][] = $this->formatThreadSummary($thread);
                 }
             }
@@ -66,22 +76,23 @@ class CatalogParser
         return $results;
     }
 
-    private function isUtwg(string $sub, string $com): bool
+    private function matchesUtwgSubject(string $sub): bool
     {
-        if (preg_match('/(?:\/utwg\/|unemployable\s+tech\s+workers)/i', $sub)) {
-            return true;
-        }
+        return (bool)preg_match('/(?:\/utwg\/|unemployable\s+tech\s+workers)/i', $sub);
+    }
 
+    private function matchesTwgSubject(string $sub): bool
+    {
+        return (bool)preg_match('/(?<!u)\/twg\//i', $sub) || stripos($sub, 'tech workers general') !== false;
+    }
+
+    private function matchesUtwgComment(string $com): bool
+    {
         return (bool)preg_match('/(?:\/utwg\/|unemployable\s+tech\s+workers\s+general)/i', $com);
     }
 
-    private function isTwg(string $sub, string $com): bool
+    private function matchesTwgComment(string $com): bool
     {
-        // Must match /twg/ but NOT /utwg/
-        if (preg_match('/(?<!u)\/twg\//i', $sub) || stripos($sub, 'tech workers general') !== false) {
-            return true;
-        }
-
         return (bool)(preg_match('/(?<!u)\/twg\//i', $com) && stripos($com, 'tech workers general') !== false);
     }
 
